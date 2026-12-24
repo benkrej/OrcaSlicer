@@ -600,6 +600,11 @@ protected:
     Box          m_pilebb;      // The bounding box of the merged pile.
     ItemGroup m_remaining;      // Remaining items
     ItemGroup m_items;          // allready packed items
+    // What the object function needs of the packed items that are not virtual. It is evaluated
+    // thousands of times per item, so this is gathered once per item, before packing it.
+    struct PackedInfo { Point center; double height; int filament_temp_type; };
+    std::vector<PackedInfo> m_packed;
+    std::set<int>           m_packed_extruders;
     std::vector<Box> m_excluded_and_extruCali_regions;  // excluded and extrusion calib regions
     size_t    m_item_count = 0; // Number of all items to be packed
     ArrangeParams params;
@@ -895,18 +900,18 @@ protected:
         else {
             int valid_items_cnt = 0;
             double height_score = 0;
-            for (int i = 0; i < m_items.size(); i++) {
-                Item& p = m_items[i];
-                if (!p.is_virt_object) {
-                    valid_items_cnt++;
-                    // 高度接近的件尽量摆到一起
-                    height_score += (1- std::abs(item.height - p.height) / params.printable_height)
-                        * norm(pl::distance(ibb.center(), p.boundingBox().center()));
-                    //score += LARGE_COST_TO_REJECT * (item.bed_temp - p.bed_temp != 0);
-                    if (!Print::is_filaments_compatible({ item.filament_temp_type,p.filament_temp_type })) {
-                        score += LARGE_COST_TO_REJECT;
-                        break;
-                    }
+            const Point center = ibb.center();
+            for (const PackedInfo &p : m_packed) {
+                valid_items_cnt++;
+                // 高度接近的件尽量摆到一起
+                height_score += (1- std::abs(item.height - p.height) / params.printable_height)
+                    * norm(pl::distance(center, p.center));
+                //score += LARGE_COST_TO_REJECT * (item.bed_temp - p.bed_temp != 0);
+                // Only a high and a low temperature filament together are incompatible.
+                if ((item.filament_temp_type == FilamentTempType::HighTemp && p.filament_temp_type == FilamentTempType::LowTemp) ||
+                    (item.filament_temp_type == FilamentTempType::LowTemp && p.filament_temp_type == FilamentTempType::HighTemp)) {
+                    score += LARGE_COST_TO_REJECT;
+                    break;
                 }
             }
             if (valid_items_cnt > 0)
@@ -929,30 +934,24 @@ protected:
             }
         }
 
-        std::set<int> extruder_ids;
-        for (int i = 0; i < m_items.size(); i++) {
-            Item& p = m_items[i];
-            if (p.is_virt_object) continue;
-            extruder_ids.insert(p.extrude_ids.begin(),p.extrude_ids.end());
-        }
-
         // add a large cost if not multi materials on same plate is not allowed
         if (!params.allow_multi_materials_on_same_plate) {
             // it's the first object, which can be multi-color
-            bool first_object                 = extruder_ids.empty();
+            bool first_object                 = m_packed_extruders.empty();
             // the two objects (previously packed items and the current item) are considered having same color if either one's colors are a subset of the other
             std::set<int> item_extruder_ids(item.extrude_ids.begin(), item.extrude_ids.end());
-            bool same_color_with_previous_items = std::includes(item_extruder_ids.begin(), item_extruder_ids.end(), extruder_ids.begin(), extruder_ids.end())
-                || std::includes(extruder_ids.begin(), extruder_ids.end(), item_extruder_ids.begin(), item_extruder_ids.end());
+            bool same_color_with_previous_items = std::includes(item_extruder_ids.begin(), item_extruder_ids.end(), m_packed_extruders.begin(), m_packed_extruders.end())
+                || std::includes(m_packed_extruders.begin(), m_packed_extruders.end(), item_extruder_ids.begin(), item_extruder_ids.end());
             if (!(first_object || same_color_with_previous_items)) score += LARGE_COST_TO_REJECT * 1.3;
         }
         // for layered printing, we want extruder change as few as possible
         // this has very weak effect, CAN NOT use a large weight
-        int last_extruder_cnt = extruder_ids.size();
-        extruder_ids.insert(item.extrude_ids.begin(), item.extrude_ids.end());
-        int new_extruder_cnt= extruder_ids.size();
         if (!params.is_seq_print) {
-            score += 1 * (new_extruder_cnt-last_extruder_cnt);
+            int new_extruders = 0;
+            for (auto id = item.extrude_ids.begin(); id != item.extrude_ids.end(); ++id)
+                if (m_packed_extruders.count(*id) == 0 && std::find(item.extrude_ids.begin(), id, *id) == id)
+                    ++new_extruders;
+            score += 1 * new_extruders;
         }
 
         // On a belt the parts print in belt order, so every colour change between
@@ -1036,6 +1035,14 @@ public:
             auto isBig = [this](double a) {
                 return a / m_bin_area > BIG_ITEM_TRESHOLD ;
             };
+
+            m_packed.clear();
+            m_packed_extruders.clear();
+            for (const Item &itm : m_items) {
+                if (itm.is_virt_object) continue;
+                m_packed.push_back({itm.boundingBox().center(), itm.height, itm.filament_temp_type});
+                m_packed_extruders.insert(itm.extrude_ids.begin(), itm.extrude_ids.end());
+            }
 
             for(unsigned idx = 0; idx < items.size(); ++idx) {
                 Item& itm = items[idx];
